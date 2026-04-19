@@ -20,6 +20,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List
+import re
 
 import numpy as np
 import cv2
@@ -44,6 +45,7 @@ annotate_image    = _mod.annotate_image
 ndarray_to_base64 = _mod.ndarray_to_base64
 preprocess_image  = _mod.preprocess_image
 get_detector_info = _mod.get_detector_info
+ocr_region_rescue = getattr(_mod, "_ocr_region", None)
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -81,6 +83,10 @@ async def startup():
 async def shutdown():
     await db.close_db()
 
+# ── Import Parking Logic ──────────────────────────────────────────────────────
+from backend.parking import setup_parking_routes, reserve_for_anpr
+setup_parking_routes(app)
+
 
 # ── Pydantic models ───────────────────────────────────────────────────────────
 
@@ -101,6 +107,8 @@ class PlateResult(BaseModel):
     vehicle_color: Optional[str] = None
     method:      str = "unknown"
     process_ms:  float = 0.0
+    assigned_spot: Optional[str] = None
+    unreadable_reason: Optional[str] = None
 
 
 class DetectResponse(BaseModel):
@@ -148,6 +156,52 @@ def _bytes_to_bgr(data: bytes) -> np.ndarray:
     return img
 
 
+def normalize_plate_candidate(raw_text: str):
+    base = ''.join(ch for ch in (raw_text or '').upper() if ch.isalnum())
+    if len(base) < 4:
+        return "", 0
+
+    digit_to_letter = {'0': 'O', '1': 'I', '2': 'Z', '5': 'S', '6': 'G', '8': 'B'}
+    letter_to_digit = {'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'L': '1', 'Z': '2', 'S': '5', 'B': '8', 'G': '6'}
+
+    chars = list(base)
+
+    def with_first_state_letters(text_chars):
+        out = text_chars[:]
+        for i in range(min(2, len(out))):
+            out[i] = digit_to_letter.get(out[i], out[i])
+        return out
+
+    def with_last_series_digits(text_chars):
+        out = text_chars[:]
+        for i in range(max(0, len(out) - 4), len(out)):
+            out[i] = letter_to_digit.get(out[i], out[i])
+        return out
+
+    candidates = {
+        base,
+        ''.join(with_first_state_letters(chars)),
+        ''.join(with_last_series_digits(chars)),
+        ''.join(with_last_series_digits(with_first_state_letters(chars))),
+    }
+
+    def score(candidate: str):
+        s = 0
+        if 8 <= len(candidate) <= 11:
+            s += 1
+        if len(candidate) >= 2 and candidate[:2].isalpha():
+            s += 3
+        if len(candidate) >= 4 and any(ch.isdigit() for ch in candidate[2:4]):
+            s += 2
+        if len(candidate) >= 4 and candidate[-4:].isdigit():
+            s += 3
+        if re.match(r'^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}$', candidate):
+            s += 4
+        return s
+
+    best = max(candidates, key=score)
+    return best, score(best)
+
 def _process(img: np.ndarray, source: str = "upload") -> DetectResponse:
     """Core processing: detection → annotate → build response."""
     t0         = time.perf_counter()
@@ -155,27 +209,60 @@ def _process(img: np.ndarray, source: str = "upload") -> DetectResponse:
     annotated  = annotate_image(img, detections)
     total_ms   = round((time.perf_counter() - t0) * 1000, 1)
 
-    plates = [
-        PlateResult(
-            text          = d["text"],
-            confidence    = round(d["confidence"], 4),
-            bbox          = list(d["bbox"]),
-            crop_image    = ndarray_to_base64(d["crop"]),
-            state         = d.get("state"),
-            city          = d.get("city"),
-            series_age    = d.get("series_age"),
-            owner         = d.get("telemetry", {}).get("owner"),
-            make          = d.get("telemetry", {}).get("make"),
-            speed         = d.get("telemetry", {}).get("speed_est", 0.0),
-            environment   = d.get("environment", "Daylight"),
-            camera_id     = "CAM-01", # could be passed from headers
-            vehicle_type  = d.get("vehicle_type"),
-            vehicle_color = d.get("vehicle_color"),
-            method        = d.get("method", "unknown"),
-            process_ms    = d.get("process_ms", 0.0),
+    plates = []
+    for d in detections:
+        raw_text = d.get("text") or ""
+        normalized_text, quality = normalize_plate_candidate(raw_text)
+        ocr_conf = float(d.get("confidence") or 0.0)
+
+        # Rescue pass: re-run OCR on plate crop when heuristic quality is low.
+        if quality < 4 and callable(ocr_region_rescue):
+            try:
+                rescue_text, rescue_conf, _ = ocr_region_rescue(d.get("crop"))
+                rescue_normalized, rescue_quality = normalize_plate_candidate(rescue_text or "")
+                if rescue_quality > quality or (rescue_quality == quality and rescue_conf > ocr_conf):
+                    normalized_text = rescue_normalized
+                    quality = rescue_quality
+                    ocr_conf = max(ocr_conf, float(rescue_conf or 0.0))
+            except Exception:
+                pass
+
+        readable = quality >= 4 or (quality >= 3 and len(normalized_text) >= 8 and ocr_conf >= 0.55)
+        readable_text = normalized_text if readable else "UNREADABLE"
+
+        unreadable_reason = None
+        if not readable:
+            if not normalized_text:
+                unreadable_reason = "OCR could not extract enough alphanumeric characters from the detected plate region."
+            elif len(normalized_text) < 8:
+                unreadable_reason = "Extracted text is too short for an Indian registration format."
+            elif quality < 3:
+                unreadable_reason = "Extracted text does not match expected Indian plate structure (state code, RTO code, and series)."
+            else:
+                unreadable_reason = "OCR confidence is low for this frame; try a straighter crop, higher resolution, or less glare."
+
+        plates.append(
+            PlateResult(
+                text          = readable_text,
+                confidence    = round(ocr_conf, 4),
+                bbox          = list(d["bbox"]),
+                crop_image    = ndarray_to_base64(d["crop"]),
+                state         = d.get("state"),
+                city          = d.get("city"),
+                series_age    = d.get("series_age"),
+                owner         = d.get("telemetry", {}).get("owner"),
+                make          = d.get("telemetry", {}).get("make"),
+                speed         = d.get("telemetry", {}).get("speed_est", 0.0),
+                environment   = d.get("environment", "Daylight"),
+                camera_id     = "CAM-01", # could be passed from headers
+                vehicle_type  = d.get("vehicle_type"),
+                vehicle_color = d.get("vehicle_color"),
+                method        = d.get("method", "unknown"),
+                process_ms    = d.get("process_ms", 0.0),
+                assigned_spot = reserve_for_anpr(normalized_text if readable else ""),
+                unreadable_reason = unreadable_reason,
+            )
         )
-        for d in detections
-    ]
 
     rid = str(uuid.uuid4())[:8]
     ts  = datetime.now(timezone.utc).isoformat()
@@ -209,7 +296,8 @@ def _process(img: np.ndarray, source: str = "upload") -> DetectResponse:
             environment=p.environment,
             camera_id=p.camera_id,
             vehicle_type=p.vehicle_type,
-            vehicle_color=p.vehicle_color
+            vehicle_color=p.vehicle_color,
+            assigned_spot=p.assigned_spot
         ))
 
     return resp
@@ -276,15 +364,15 @@ async def get_history(limit: int = Query(20, ge=1, le=100), state: Optional[str]
     # Frontend expects HistoryEntry which has a list of plates. 
     # Since DB stores 1 row per plate, we might need to group them.
     
-    entries = []
     # Simple grouping by UUID
     groups = {}
     for r in records:
         uid = r["uuid"]
+        ts_value = r["timestamp"] or datetime.now(timezone.utc)
         if uid not in groups:
             groups[uid] = {
                 "id": uid,
-                "timestamp": r["timestamp"].isoformat(),
+                "timestamp": ts_value.isoformat(),
                 "plates": [],
                 "total_found": 0,
                 "source": r["source"],
@@ -304,7 +392,8 @@ async def get_history(limit: int = Query(20, ge=1, le=100), state: Optional[str]
             environment=r["environment"],
             camera_id=r["camera_id"],
             vehicle_type=r["vehicle_type"],
-            vehicle_color=r["vehicle_color"]
+            vehicle_color=r["vehicle_color"],
+            assigned_spot=r["assigned_spot"]
         ))
         groups[uid]["total_found"] += 1
     
@@ -331,9 +420,10 @@ async def export_history():
     writer.writerow(["ID", "Timestamp", "Plate Text", "Confidence", "State", "City", "Source", "Process Time (ms)"])
     
     for r in records:
+        ts_value = r["timestamp"] or datetime.now(timezone.utc)
         writer.writerow([
             r["uuid"], 
-            r["timestamp"].isoformat(), 
+            ts_value.isoformat(), 
             r["plate_text"], 
             f"{r['confidence']:.4f}", 
             r["state"] or "Unknown", 

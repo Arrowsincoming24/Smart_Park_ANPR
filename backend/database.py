@@ -32,6 +32,7 @@ detections = sqlalchemy.Table(
     sqlalchemy.Column("source", sqlalchemy.String(100)),
     sqlalchemy.Column("total_ms", sqlalchemy.Float),
     sqlalchemy.Column("crop_image", sqlalchemy.Text), # Storing as base64 for simplicity in this project
+    sqlalchemy.Column("assigned_spot", sqlalchemy.String(20), nullable=True),
 )
 
 # ── Pydantic Models ───────────────────────────────────────────────────────────
@@ -55,6 +56,7 @@ class DetectionRecord(BaseModel):
     source: str
     total_ms: float
     crop_image: str
+    assigned_spot: Optional[str] = None
 
 # ── DB Helpers ────────────────────────────────────────────────────────────────
 
@@ -65,6 +67,10 @@ async def init_db():
     # Create tables if they don't exist
     engine = sqlalchemy.create_engine(DATABASE_URL)
     metadata.create_all(engine)
+    try:
+        await database.execute("ALTER TABLE detections ADD COLUMN assigned_spot VARCHAR(20)")
+    except Exception:
+        pass # Column already exists
 
 async def close_db():
     await database.disconnect()
@@ -86,6 +92,7 @@ async def save_detection(
     camera_id: str = "CAM-01",
     vehicle_type: Optional[str] = None,
     vehicle_color: Optional[str] = None,
+    assigned_spot: Optional[str] = None,
 ):
     query = detections.insert().values(
         uuid=uuid,
@@ -103,7 +110,8 @@ async def save_detection(
         vehicle_color=vehicle_color,
         source=source,
         total_ms=total_ms,
-        crop_image=crop_image
+        crop_image=crop_image,
+        assigned_spot=assigned_spot
     )
     return await database.execute(query)
 
